@@ -1,5 +1,27 @@
 # Audit and measured improvements
 
+## Latest verification run (2026-12-05, WSL2 Ubuntu 24.04, kernel 5.15, etcd 3.4.30)
+
+Run on the final code, as root in WSL, with the Go 1.25.5 and Rust toolchains in WSL:
+
+| Suite | Result |
+| --- | --- |
+| Rust unit tests (`cargo test --release`) | 12 of 12 |
+| Go coordinator tests against etcd (`ETCD_ENDPOINTS`) | all pass |
+| Smoke (`tests/smoke.sh`) | 50 of 50 |
+| Registry (`tests/registry.sh`) | 5 of 5 |
+| Private registry (`tests/private-registry.sh`) | 6 of 6 |
+| Cluster (`tests/cluster.sh`) | 17 of 17 |
+| Multi-host (`tests/multihost.sh`) | 6 of 6 |
+| Three-node etcd failover (`tests/etcd-cluster.sh`) | 10 of 10 |
+
+Two fixes came out of this run. The smoke test picked the "exit 3" run record by file
+modification time, which ties when records are written in the same timestamp tick; it now
+selects by command. The coordinator's leftover `_ = a` line in `Metrics` was removed.
+
+The load numbers in the sections below were measured before the last two commits. Rerun
+`tests/load.sh` before quoting them.
+
 Each finding below was reproduced before it was fixed. The before and after numbers come
 from the test or benchmark named in each row, run on the same machine. Everything was run
 on one computer (Intel i5-12400, WSL2 Ubuntu, etcd 3.4 on one node).

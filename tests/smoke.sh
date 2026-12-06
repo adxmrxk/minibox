@@ -120,7 +120,9 @@ done" ] && echo yes || echo no)"
 # ---- milestone 5: state records and signals ----
 
 "$BIN" run -- sh -c 'exit 3' >/dev/null
-latest=$(ls -t "$STATE"/*.json 2>/dev/null | head -n1)
+# Pick the record by its command, not by modification time: timestamps are coarse, so
+# records written in the same tick can tie and sort in the wrong order.
+latest=$(grep -l '"exit 3"' "$STATE"/*.json 2>/dev/null | head -n1)
 report "state: record written with status exited and exit code 3" \
     "$(grep -q '"status": "exited"' "$latest" 2>/dev/null && grep -q '"exit_code": 3' "$latest" && echo yes || echo no)"
 

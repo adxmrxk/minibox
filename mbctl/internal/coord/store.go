@@ -843,7 +843,6 @@ func (s *Store) Metrics() (string, error) {
 		}
 		online++
 		slots += a.Slots
-		_ = a
 	}
 
 	var b strings.Builder
