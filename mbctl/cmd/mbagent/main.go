@@ -7,7 +7,9 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,13 +17,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,6 +44,7 @@ func main() {
 	name := flag.String("name", hostname(), "name this agent reports as")
 	slots := flag.Int("slots", 2, "how many jobs can run at once")
 	minibox := flag.String("minibox", "minibox", "path to the minibox binary")
+	cacheDir := flag.String("cache-dir", "/var/lib/minibox/cache", "where named job caches are kept, one folder per owner")
 	idle := flag.Duration("interval", 2*time.Second, "how often to poll when there is nothing to do")
 	caFile := flag.String("ca", "", "PEM file with the CA or certificate that signed the coordinator's TLS cert")
 	flag.Parse()
@@ -73,7 +79,7 @@ func main() {
 		log.Printf("running %s: %s", job.ID, strings.Join(job.Spec.Cmd, " "))
 		go func(j *jobs.Job) {
 			defer running.Add(-1)
-			runJob(c, *name, *minibox, j)
+			runJob(c, *name, *minibox, *cacheDir, j)
 		}(job)
 	}
 }
@@ -102,11 +108,59 @@ func newHTTPClient(caFile string) (*http.Client, error) {
 	}, nil
 }
 
-func runJob(c *client, name, minibox string, j *jobs.Job) {
-	cmd := exec.Command(minibox, buildArgs(j.Spec)...)
+// logInterval is how often a running job's output is sent to the coordinator.
+const logInterval = 2 * time.Second
+
+func runJob(c *client, name, minibox, cacheRoot string, j *jobs.Job) {
 	out := &tailBuffer{max: maxLogBytes}
+
+	var volumes []string // HOST:GUEST pairs for -v
+	if j.Spec.Cache != "" {
+		dir := filepath.Join(cacheRoot, j.Owner, j.Spec.Cache)
+		if err := prepareVolume(dir); err != nil {
+			failJob(c, name, j, out, fmt.Errorf("create cache folder: %w", err))
+			return
+		}
+		volumes = append(volumes, dir+":/cache")
+	}
+	outDir := ""
+	if j.Spec.Artifacts {
+		dir, err := os.MkdirTemp("", "mb-out-")
+		if err != nil {
+			failJob(c, name, j, out, fmt.Errorf("create output folder: %w", err))
+			return
+		}
+		outDir = dir
+		defer os.RemoveAll(outDir)
+		if err := prepareVolume(outDir); err != nil {
+			failJob(c, name, j, out, fmt.Errorf("prepare output folder: %w", err))
+			return
+		}
+		volumes = append(volumes, outDir+":/out")
+	}
+
+	cmd := exec.Command(minibox, buildArgs(j.Spec, volumes)...)
 	cmd.Stdout = out
 	cmd.Stderr = out
+
+	// Send the output so far while the job runs, so `mbctl follow` can show it live.
+	stop := make(chan struct{})
+	var sender sync.WaitGroup
+	sender.Add(1)
+	go func() {
+		defer sender.Done()
+		t := time.NewTicker(logInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				// A missed update is harmless: the next one, or the final report, has the output.
+				_ = c.sendLog(j.ID, name, out.String())
+			}
+		}
+	}()
 
 	code := 0
 	if err := cmd.Run(); err != nil {
@@ -117,6 +171,12 @@ func runJob(c *client, name, minibox string, j *jobs.Job) {
 			code = -1
 			out.Write([]byte(fmt.Sprintf("mbagent: could not start minibox: %v\n", err)))
 		}
+	}
+	close(stop)
+	sender.Wait()
+
+	if outDir != "" {
+		uploadArtifact(c, j.ID, outDir, out)
 	}
 
 	status := jobs.Failed
@@ -131,6 +191,150 @@ func runJob(c *client, name, minibox string, j *jobs.Job) {
 		return
 	}
 	log.Printf("finished %s: %s (exit %d)", j.ID, status, code)
+}
+
+// jobUID is the host user a job's root runs as (minibox maps root inside a job to uid 100000).
+// A writable volume has to be owned by it, or the job's writes do not reach the host folder.
+const jobUID = 100000
+
+// prepareVolume creates a folder that a job will write to and hands it to the job's user.
+func prepareVolume(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chown(dir, jobUID, jobUID); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o755)
+}
+
+// failJob reports a job that could not start, with the reason in its log.
+func failJob(c *client, name string, j *jobs.Job, out *tailBuffer, cause error) {
+	out.Write([]byte(fmt.Sprintf("mbagent: %v\n", cause)))
+	if err := reportWithRetry(c, j.ID, name, jobs.Failed, -1, out.String()); err != nil {
+		log.Printf("report %s: %v", j.ID, err)
+	}
+	log.Printf("finished %s: failed (%v)", j.ID, cause)
+}
+
+// uploadArtifact packs the job's output folder and sends it. A folder that is empty or too
+// big is not sent, and the reason goes into the job's log instead.
+func uploadArtifact(c *client, id, dir string, out *tailBuffer) {
+	data, ok, err := collectArtifact(dir)
+	switch {
+	case err != nil:
+		out.Write([]byte(fmt.Sprintf("mbagent: could not collect /out: %v\n", err)))
+		return
+	case data == nil:
+		out.Write([]byte(fmt.Sprintf("mbagent: /out is larger than %d bytes compressed, not kept\n", jobs.MaxArtifactBytes)))
+		return
+	case !ok:
+		return // nothing was written to /out
+	}
+	// Retry server errors and dropped connections, as results are retried. A 4xx is final.
+	var err2 error
+	delay := 200 * time.Millisecond
+	for i := 0; i < 5; i++ {
+		_, err2 = c.upload(id, data)
+		if err2 == nil {
+			return
+		}
+		var he *httpError
+		if errors.As(err2, &he) && he.code < 500 {
+			break
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
+	out.Write([]byte(fmt.Sprintf("mbagent: could not upload artifact: %v\n", err2)))
+}
+
+// collectArtifact packs dir into a gzipped tar. It returns the archive, and ok=false when
+// nothing was archived. The archive is nil when it grew past the size limit. Symlinks and
+// other special files are skipped, so a job cannot make the agent read files outside its
+// output folder.
+func collectArtifact(dir string) ([]byte, bool, error) {
+	var buf bytes.Buffer
+	lw := &limitWriter{w: &buf, max: jobs.MaxArtifactBytes}
+	gz := gzip.NewWriter(lw)
+	tw := tar.NewWriter(gz)
+	entries := 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name = filepath.ToSlash(rel) + "/"
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+		case info.Mode().IsRegular():
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name = filepath.ToSlash(rel)
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if _, err := io.Copy(tw, f); err != nil {
+				return err
+			}
+		default:
+			return nil // symlinks, devices, sockets: not archived
+		}
+		entries++
+		return nil
+	})
+	// The size limit surfaces as a write error somewhere in the chain, so check it first.
+	if err == nil {
+		err = tw.Close()
+	}
+	if err == nil {
+		err = gz.Close()
+	}
+	if lw.exceeded {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return buf.Bytes(), entries > 0, nil
+}
+
+// limitWriter stops accepting data once max bytes have been written, and records that it did.
+type limitWriter struct {
+	w        io.Writer
+	max      int
+	n        int
+	exceeded bool
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if l.n+len(p) > l.max {
+		l.exceeded = true
+		return 0, errors.New("archive is too large")
+	}
+	l.n += len(p)
+	return l.w.Write(p)
 }
 
 // reportWithRetry sends a job's result, retrying with backoff while the coordinator is
@@ -165,9 +369,13 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
-// buildArgs turns a job spec into `minibox run` arguments.
-func buildArgs(s jobs.Spec) []string {
+// buildArgs turns a job spec into `minibox run` arguments. volumes are HOST:GUEST pairs the
+// agent adds for the job's cache and output folders.
+func buildArgs(s jobs.Spec, volumes []string) []string {
 	args := []string{"run", "--image", s.Image}
+	for _, v := range volumes {
+		args = append(args, "-v", v)
+	}
 	if s.Net != "" {
 		args = append(args, "--net", s.Net)
 	}
@@ -198,13 +406,17 @@ func buildArgs(s jobs.Spec) []string {
 	return append(args, s.Cmd...)
 }
 
-// tailBuffer keeps the last max bytes written to it, so a chatty job can't fill memory.
+// tailBuffer keeps the last max bytes written to it, so a chatty job can't fill memory. It is
+// written by the job's output pipes and read by the live-log sender, so it is locked.
 type tailBuffer struct {
+	mu  sync.Mutex
 	buf []byte
 	max int
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.buf = append(t.buf, p...)
 	if len(t.buf) > t.max {
 		t.buf = t.buf[len(t.buf)-t.max:]
@@ -212,7 +424,11 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (t *tailBuffer) String() string { return string(t.buf) }
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
 
 // client talks to the coordinator.
 type client struct {
@@ -268,6 +484,38 @@ func (c *client) poll(name string, slots, running int) (*jobs.Job, error) {
 		return nil, nil
 	}
 	return &job, nil
+}
+
+// sendLog replaces a running job's output on the coordinator.
+func (c *client) sendLog(id, name, log string) error {
+	_, err := c.do(http.MethodPost, "/v1/jobs/"+id+"/log", map[string]any{
+		"agent": name,
+		"log":   log,
+	}, nil)
+	return err
+}
+
+// upload sends a job's output archive, which is raw gzip data, not JSON.
+func (c *client) upload(id string, data []byte) (int, error) {
+	req, err := http.NewRequest(http.MethodPost, c.base+"/v1/jobs/"+id+"/artifact", bytes.NewReader(data))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return resp.StatusCode, &httpError{
+			code: resp.StatusCode,
+			msg:  fmt.Sprintf("upload artifact: %s: %s", resp.Status, strings.TrimSpace(string(msg))),
+		}
+	}
+	return resp.StatusCode, nil
 }
 
 func (c *client) report(id, name string, status jobs.Status, code int, log string) error {

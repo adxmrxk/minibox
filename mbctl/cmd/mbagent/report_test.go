@@ -61,7 +61,7 @@ func TestReportsSurviveTransientCoordinatorErrors(t *testing.T) {
 	c := &client{base: srv.URL, token: "t", http: srv.Client()}
 	for i := 1; i <= total; i++ {
 		job := &jobs.Job{ID: fmt.Sprintf("job-%d", i), Spec: jobs.Spec{Image: "ci", Cmd: []string{"true"}}}
-		runJob(c, "test-host", self, job)
+		runJob(c, "test-host", self, t.TempDir(), job)
 	}
 
 	lost := 0

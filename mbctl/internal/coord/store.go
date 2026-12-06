@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,6 +70,11 @@ var (
 type Store struct {
 	cli    *clientv3.Client
 	prefix string
+
+	// ArtifactDir is the folder on the coordinator's disk where job artifacts are kept, one file
+	// per job. Artifacts are not stored in etcd, which is not meant for large values. Every
+	// coordinator instance that serves artifacts must see the same folder.
+	ArtifactDir string
 
 	// Now is the clock used for timestamps. LeaseTTL is how long an agent can go silent.
 	Now      func() time.Time
@@ -166,6 +173,33 @@ func (s *Store) assignedKey(seq int64) string {
 	return fmt.Sprintf("%s%020d", s.assignedPrefix(), seq)
 }
 func (s *Store) agentKey(name string) string { return s.agentsPrefix() + name }
+func (s *Store) artifactPath(seq int64) string {
+	return filepath.Join(s.ArtifactDir, fmt.Sprintf("%020d.tgz", seq))
+}
+func (s *Store) pipelineKey(seq int64) string {
+	return fmt.Sprintf("%s/pipelines/%020d", s.prefix, seq)
+}
+
+// RepairPipelines moves every running pipeline on as far as it can go. It recovers pipelines
+// whose step finished while the coordinator was failing to write the next step. mbd calls it
+// on a timer, so a pipeline is repaired even when nobody reads it.
+func (s *Store) RepairPipelines(ctx context.Context) error {
+	prefix := fmt.Sprintf("%s/pipelines/", s.prefix)
+	resp, err := s.cli.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly())
+	if err != nil {
+		return err
+	}
+	for _, kv := range resp.Kvs {
+		seq, err := strconv.ParseInt(strings.TrimPrefix(string(kv.Key), prefix), 10, 64)
+		if err != nil {
+			continue
+		}
+		if _, err := s.advancePipeline(seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (s *Store) ownerPrefix(owner string) string {
 	return s.prefix + "/owners/" + owner + "/"
 }
@@ -207,14 +241,21 @@ func (s *Store) Submit(spec jobs.Spec, owner string) (jobs.Job, error) {
 	if err != nil {
 		return jobs.Job{}, err
 	}
+	return s.writeJob(next, spec, owner, "", 0)
+}
+
+// writeJob stores a new queued job under the given number. The number must be unused.
+func (s *Store) writeJob(seq int64, spec jobs.Spec, owner, pipeline string, step int) (jobs.Job, error) {
 	now := s.Now()
 	job := jobs.Job{
-		ID:        jobID(next),
+		ID:        jobID(seq),
 		Owner:     owner,
 		Spec:      spec,
 		Status:    jobs.Queued,
 		Submitted: now,
 		Updated:   now,
+		Pipeline:  pipeline,
+		Step:      step,
 	}
 	raw, err := json.Marshal(job)
 	if err != nil {
@@ -225,13 +266,323 @@ func (s *Store) Submit(spec jobs.Spec, owner string) (jobs.Job, error) {
 	ctx, cancel := ctxTimeout()
 	defer cancel()
 	if _, err := s.cli.Txn(ctx).Then(
-		clientv3.OpPut(s.jobKey(next), string(raw)),
-		clientv3.OpPut(s.queueKey(next), ""),
-		clientv3.OpPut(s.ownerKey(owner, next), ""),
+		clientv3.OpPut(s.jobKey(seq), string(raw)),
+		clientv3.OpPut(s.queueKey(seq), ""),
+		clientv3.OpPut(s.ownerKey(owner, seq), ""),
 	).Commit(); err != nil {
 		return jobs.Job{}, err
 	}
 	return job, nil
+}
+
+// AppendLog replaces the output kept for a running job. Only the agent the job is assigned to
+// may do this, so a stale or wrong agent can't overwrite another agent's output.
+func (s *Store) AppendLog(id, name, log string) error {
+	seq, err := parseJobID(id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	log = keepTail(log, MaxLogBytes)
+	_, err = s.updateJob(seq, func(j *jobs.Job) error {
+		if j.Status != jobs.Assigned || j.Agent != name {
+			return ErrNotAssigned
+		}
+		j.Log = log
+		return nil
+	}, func() ([]clientv3.Cmp, []clientv3.Op) { return nil, nil })
+	if errors.Is(err, errSkip) {
+		return ErrNotAssigned
+	}
+	return err
+}
+
+// SetArtifact stores the output archive of a job the agent is running. It is written before
+// the job is reported, so the artifact is there once the job shows as finished.
+func (s *Store) SetArtifact(id, name string, data []byte) error {
+	seq, err := parseJobID(id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if len(data) > jobs.MaxArtifactBytes {
+		return fmt.Errorf("%w: artifact is larger than %d bytes", ErrInvalid, jobs.MaxArtifactBytes)
+	}
+	if s.ArtifactDir == "" {
+		return errors.New("artifact storage is not configured")
+	}
+	cur, ok := s.Get(id)
+	if !ok {
+		return fmt.Errorf("%w: no such job", ErrInvalid)
+	}
+	if cur.Status != jobs.Assigned || cur.Agent != name {
+		return ErrNotAssigned
+	}
+	if err := writeFileAtomic(s.artifactPath(seq), data); err != nil {
+		return fmt.Errorf("store artifact: %w", err)
+	}
+	_, err = s.updateJob(seq, func(j *jobs.Job) error {
+		if j.Status != jobs.Assigned || j.Agent != name {
+			return ErrNotAssigned
+		}
+		j.HasArtifact = true
+		return nil
+	}, func() ([]clientv3.Cmp, []clientv3.Op) { return nil, nil })
+	if errors.Is(err, errSkip) {
+		return ErrNotAssigned
+	}
+	return err
+}
+
+// Artifact returns the output archive of a job, if it has one.
+func (s *Store) Artifact(id string) ([]byte, bool) {
+	seq, err := parseJobID(id)
+	if err != nil {
+		return nil, false
+	}
+	if s.ArtifactDir == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(s.artifactPath(seq))
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+// writeFileAtomic writes to a temporary file and renames it, so a reader never sees a partial artifact.
+func writeFileAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// CreatePipeline stores a pipeline and starts its first step.
+func (s *Store) CreatePipeline(steps []jobs.Spec, owner string) (jobs.Pipeline, error) {
+	if strings.TrimSpace(owner) == "" {
+		return jobs.Pipeline{}, fmt.Errorf("%w: owner is required", ErrInvalid)
+	}
+	if err := jobs.ValidatePipeline(steps); err != nil {
+		return jobs.Pipeline{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	next, err := s.nextSeq()
+	if err != nil {
+		return jobs.Pipeline{}, err
+	}
+	now := s.Now()
+	p := jobs.Pipeline{
+		ID:        pipelineID(next),
+		Owner:     owner,
+		Steps:     steps,
+		Jobs:      []string{},
+		Status:    "running",
+		Submitted: now,
+		Updated:   now,
+	}
+	if err := s.putPipeline(next, p, nil); err != nil {
+		return jobs.Pipeline{}, err
+	}
+	if _, err := s.advancePipeline(next); err != nil {
+		return jobs.Pipeline{}, err
+	}
+	out, ok := s.Pipeline(p.ID)
+	if !ok {
+		return jobs.Pipeline{}, errors.New("pipeline vanished after it was created")
+	}
+	return out, nil
+}
+
+// Pipeline returns a pipeline and moves it forward if its last step has finished. Calling it
+// again after a crash therefore repairs a pipeline whose next step was never started.
+func (s *Store) Pipeline(id string) (jobs.Pipeline, bool) {
+	seq, err := parseIDWithPrefix(id, "pipe-")
+	if err != nil {
+		return jobs.Pipeline{}, false
+	}
+	p, _, ok, err := s.getPipeline(seq)
+	if err != nil || !ok {
+		return jobs.Pipeline{}, false
+	}
+	if p.Status == "running" {
+		if p2, err := s.advancePipeline(seq); err == nil {
+			p = p2
+		}
+	}
+	return p, true
+}
+
+func (s *Store) getPipeline(seq int64) (jobs.Pipeline, int64, bool, error) {
+	ctx, cancel := ctxTimeout()
+	defer cancel()
+	resp, err := s.cli.Get(ctx, s.pipelineKey(seq))
+	if err != nil {
+		return jobs.Pipeline{}, 0, false, err
+	}
+	if len(resp.Kvs) == 0 {
+		return jobs.Pipeline{}, 0, false, nil
+	}
+	var p jobs.Pipeline
+	if err := json.Unmarshal(resp.Kvs[0].Value, &p); err != nil {
+		return jobs.Pipeline{}, 0, false, fmt.Errorf("corrupt pipeline %s: %w", pipelineID(seq), err)
+	}
+	return p, resp.Kvs[0].ModRevision, true, nil
+}
+
+// putPipeline writes a pipeline. With rev set, the write only happens if the pipeline has not
+// changed since it was read, so two callers can't both start the same step.
+func (s *Store) putPipeline(seq int64, p jobs.Pipeline, rev *int64) error {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := ctxTimeout()
+	defer cancel()
+	if rev == nil {
+		_, err = s.cli.Put(ctx, s.pipelineKey(seq), string(raw))
+		return err
+	}
+	txn, err := s.cli.Txn(ctx).If(
+		clientv3.Compare(clientv3.ModRevision(s.pipelineKey(seq)), "=", *rev),
+	).Then(clientv3.OpPut(s.pipelineKey(seq), string(raw))).Commit()
+	if err != nil {
+		return err
+	}
+	if !txn.Succeeded {
+		return errPipelineChanged
+	}
+	return nil
+}
+
+var errPipelineChanged = errors.New("pipeline changed under us")
+
+// advancePipeline starts the next step, or ends the pipeline, based on its last job. It is
+// safe to call at any time and more than once: nothing happens unless the last step is done.
+func (s *Store) advancePipeline(seq int64) (jobs.Pipeline, error) {
+	for attempt := 0; attempt < 20; attempt++ {
+		p, rev, ok, err := s.getPipeline(seq)
+		if err != nil {
+			return jobs.Pipeline{}, err
+		}
+		if !ok {
+			return jobs.Pipeline{}, fmt.Errorf("%w: no such pipeline", ErrInvalid)
+		}
+		if p.Status != "running" {
+			return p, nil
+		}
+
+		// step is the index of the step to start next. jobSeq is the number its job gets.
+		var step int
+		var jobSeq int64
+		n := len(p.Jobs)
+		if n == 0 {
+			step = 0
+			if jobSeq, err = s.nextSeq(); err != nil {
+				return jobs.Pipeline{}, err
+			}
+		} else {
+			lastSeq, err := parseJobID(p.Jobs[n-1])
+			if err != nil {
+				return jobs.Pipeline{}, err
+			}
+			last, found, err := s.lookupJob(lastSeq)
+			if err != nil {
+				return jobs.Pipeline{}, err
+			}
+			if found {
+				if !last.Status.Finished() {
+					return p, nil
+				}
+				if last.Status != jobs.Succeeded {
+					return s.finishPipeline(seq, p, rev, "failed")
+				}
+				if n == len(p.Steps) {
+					return s.finishPipeline(seq, p, rev, "succeeded")
+				}
+				step = n
+				if jobSeq, err = s.nextSeq(); err != nil {
+					return jobs.Pipeline{}, err
+				}
+			} else {
+				// The job record was lost after the pipeline recorded it, which can only happen
+				// after a crash. Write it again under the same number.
+				step = n - 1
+				jobSeq = lastSeq
+			}
+		}
+
+		if jobSeq != 0 && (n == 0 || step == n) {
+			p.Jobs = append(p.Jobs, jobID(jobSeq))
+		}
+		p.Updated = s.Now()
+		if err := s.putPipeline(seq, p, &rev); err != nil {
+			if errors.Is(err, errPipelineChanged) {
+				continue
+			}
+			return jobs.Pipeline{}, err
+		}
+		if _, err := s.writeJob(jobSeq, p.Steps[step], p.Owner, pipelineID(seq), step); err != nil {
+			return jobs.Pipeline{}, err
+		}
+		return p, nil
+	}
+	return jobs.Pipeline{}, fmt.Errorf("pipeline %s: too much contention", pipelineID(seq))
+}
+
+// finishPipeline marks a pipeline as ended, unless someone else already changed it.
+func (s *Store) finishPipeline(seq int64, p jobs.Pipeline, rev int64, status string) (jobs.Pipeline, error) {
+	p.Status = status
+	p.Updated = s.Now()
+	if err := s.putPipeline(seq, p, &rev); err != nil {
+		if errors.Is(err, errPipelineChanged) {
+			// Another caller moved the pipeline. Read it again and let the caller decide.
+			return s.advancePipeline(seq)
+		}
+		return jobs.Pipeline{}, err
+	}
+	return p, nil
+}
+
+// lookupJob reads one job and tells "not found" apart from "could not read".
+func (s *Store) lookupJob(seq int64) (jobs.Job, bool, error) {
+	ctx, cancel := ctxTimeout()
+	defer cancel()
+	resp, err := s.cli.Get(ctx, s.jobKey(seq))
+	if err != nil {
+		return jobs.Job{}, false, err
+	}
+	if len(resp.Kvs) == 0 {
+		return jobs.Job{}, false, nil
+	}
+	var j jobs.Job
+	if err := json.Unmarshal(resp.Kvs[0].Value, &j); err != nil {
+		return jobs.Job{}, false, fmt.Errorf("corrupt job %s: %w", jobID(seq), err)
+	}
+	return j, true, nil
+}
+
+func pipelineID(seq int64) string { return "pipe-" + strconv.FormatInt(seq, 10) }
+
+// parseIDWithPrefix reads the number from an ID such as "pipe-7".
+func parseIDWithPrefix(id, prefix string) (int64, error) {
+	if !strings.HasPrefix(id, prefix) {
+		return 0, fmt.Errorf("%w: bad id %q", ErrInvalid, id)
+	}
+	n, err := strconv.ParseInt(strings.TrimPrefix(id, prefix), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%w: bad id %q", ErrInvalid, id)
+	}
+	return n, nil
 }
 
 // idBlockSize is how many job numbers a coordinator reserves at a time.
@@ -636,7 +987,7 @@ func (s *Store) Report(id, name string, status jobs.Status, exitCode int, log st
 		return err
 	}
 	log = keepTail(log, MaxLogBytes)
-	_, err = s.updateJob(seq, func(j *jobs.Job) error {
+	job, err := s.updateJob(seq, func(j *jobs.Job) error {
 		if j.Status != jobs.Assigned || j.Agent != name {
 			return ErrNotAssigned
 		}
@@ -652,7 +1003,20 @@ func (s *Store) Report(id, name string, status jobs.Status, exitCode int, log st
 	if errors.Is(err, errSkip) {
 		return ErrNotAssigned
 	}
+	if err == nil && job.Pipeline != "" {
+		// The step is done, so the pipeline may start its next step. A failure here is not
+		// the agent's problem and the report has already been recorded, so it is ignored.
+		// Reading the pipeline again (GET /v1/pipelines/{id}) repairs it.
+		_, _ = s.advancePipeline(pipelineSeq(job.Pipeline))
+	}
 	return err
+}
+
+// pipelineSeq returns the number of a pipeline ID. The ID was written by this package, so a
+// parse failure cannot happen for a stored job.
+func pipelineSeq(id string) int64 {
+	n, _ := parseIDWithPrefix(id, "pipe-")
+	return n
 }
 
 // updateJob reads a job, applies mutate, and writes it back in one transaction. The write

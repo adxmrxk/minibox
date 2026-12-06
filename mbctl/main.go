@@ -49,6 +49,12 @@ func main() {
 		usage()
 	}
 	cmd := os.Args[1]
+	if remoteCommands[cmd] {
+		if err := runRemote(cmd, os.Args[2:]); err != nil {
+			fail(err)
+		}
+		return
+	}
 	fsFlags := flagSet(os.Args[2:])
 	dir := fsFlags.dir
 
@@ -102,7 +108,8 @@ func defaultDir() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: mbctl ps|prune|logs ID [--dir DIR]")
+	fmt.Fprintln(os.Stderr, "local:  mbctl ps|prune|logs ID [--dir DIR]")
+	fmt.Fprintln(os.Stderr, remoteUsage)
 	os.Exit(2)
 }
 

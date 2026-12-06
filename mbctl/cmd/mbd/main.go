@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -22,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	_ "net/http/pprof" // registers /debug/pprof on DefaultServeMux, served only with --pprof
@@ -52,6 +54,7 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "TLS private key file (PEM)")
 	insecure := flag.Bool("insecure-http", false, "serve plain HTTP. For local testing only; tokens are sent unencrypted")
 	etcdCA := flag.String("etcd-ca", "", "CA file (PEM) for etcd's TLS certificate. Set it when the etcd endpoints are https")
+	artifactDir := flag.String("artifact-dir", "/var/lib/minibox/artifacts", "folder where job artifacts are kept on this coordinator's disk")
 	pprofAddr := flag.String("pprof", "", "optional address for Go profiling endpoints, e.g. 127.0.0.1:6060. Off by default")
 	flag.Parse()
 
@@ -111,6 +114,7 @@ func main() {
 		log.Fatalf("mbd: %v", err)
 	}
 	defer store.Close()
+	store.ArtifactDir = *artifactDir
 
 	srv := &server{store: store}
 	mux := http.NewServeMux()
@@ -119,7 +123,23 @@ func main() {
 	mux.HandleFunc("GET /v1/jobs/{id}", a.client(srv.get))
 	mux.HandleFunc("POST /v1/agents/poll", a.agent(srv.pollHandler(a)))
 	mux.HandleFunc("POST /v1/jobs/{id}/report", a.agent(srv.reportHandler(a)))
+	mux.HandleFunc("POST /v1/jobs/{id}/log", a.agent(srv.logHandler(a)))
+	mux.HandleFunc("POST /v1/jobs/{id}/artifact", a.agent(srv.artifactHandler(a)))
+	mux.HandleFunc("GET /v1/jobs/{id}/artifact", a.client(srv.getArtifact))
+	mux.HandleFunc("POST /v1/pipelines", a.client(srv.createPipeline))
+	mux.HandleFunc("GET /v1/pipelines/{id}", a.client(srv.getPipeline))
 	mux.HandleFunc("GET /metrics", srv.metrics)
+
+	// Repair pipelines that stalled, for example after a crash between two steps.
+	go func() {
+		for range time.Tick(30 * time.Second) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			if err := store.RepairPipelines(ctx); err != nil {
+				log.Printf("mbd: pipeline repair: %v", err)
+			}
+			cancel()
+		}
+	}()
 
 	log.Printf("mbd listening on %s (tls=%t), state in etcd at %s (prefix %s)", *addr, *tlsCert != "", *etcd, *prefix)
 	if *tlsCert != "" {
@@ -364,6 +384,95 @@ func (s *server) reportHandler(a *auth) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+type logRequest struct {
+	Agent string `json:"agent"`
+	Log   string `json:"log"`
+}
+
+// logHandler accepts the output so far for a running job, so users can follow it live.
+func (s *server) logHandler(a *auth) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req logRequest
+		if err := decode(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if name, ok := a.agentName(r); !ok || name != req.Agent {
+			writeError(w, http.StatusForbidden, "this token does not belong to that agent")
+			return
+		}
+		if err := s.store.AppendLog(r.PathValue("id"), req.Agent, req.Log); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// artifactHandler stores the output archive of a job. The body is the raw gzipped tar.
+func (s *server) artifactHandler(a *auth) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name, ok := a.agentName(r)
+		if !ok {
+			writeError(w, http.StatusForbidden, "this token does not belong to an agent")
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, jobs.MaxArtifactBytes+1))
+		if err != nil {
+			writeError(w, http.StatusRequestEntityTooLarge, "artifact is larger than the limit")
+			return
+		}
+		if err := s.store.SetArtifact(r.PathValue("id"), name, body); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// getArtifact returns a job's output archive to the user who submitted the job.
+func (s *server) getArtifact(w http.ResponseWriter, r *http.Request, user string) {
+	job, ok := s.store.Get(r.PathValue("id"))
+	if !ok || job.Owner != user {
+		writeError(w, http.StatusNotFound, "no such job")
+		return
+	}
+	data, ok := s.store.Artifact(job.ID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "this job has no artifact")
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+job.ID+`.tar.gz"`)
+	_, _ = w.Write(data)
+}
+
+func (s *server) createPipeline(w http.ResponseWriter, r *http.Request, user string) {
+	var req struct {
+		Steps []jobs.Spec `json:"steps"`
+	}
+	if err := decode(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p, err := s.store.CreatePipeline(req.Steps, user)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+// getPipeline returns a pipeline to the user who created it.
+func (s *server) getPipeline(w http.ResponseWriter, r *http.Request, user string) {
+	p, ok := s.store.Pipeline(r.PathValue("id"))
+	if !ok || p.Owner != user {
+		writeError(w, http.StatusNotFound, "no such pipeline")
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 func (s *server) metrics(w http.ResponseWriter, r *http.Request) {

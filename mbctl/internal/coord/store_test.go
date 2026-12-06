@@ -34,6 +34,7 @@ func newStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	s.LeaseTTL = 3 * time.Second
+	s.ArtifactDir = t.TempDir()
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -109,12 +110,23 @@ func TestDeadAgentJobsAreRequeued(t *testing.T) {
 	j, _ := s.Submit(spec(), "tester")
 	s.Poll("agent-a", 1, 0)
 
-	// agent-a stops polling. Its lease runs out after LeaseTTL.
-	time.Sleep(s.LeaseTTL + time.Second)
-
-	job, err := s.Poll("agent-b", 1, 0)
-	if err != nil || job == nil {
-		t.Fatalf("expected the requeued job, got %v, %v", job, err)
+	// agent-a stops polling. Its lease runs out after LeaseTTL. etcd expires leases on its own
+	// schedule, which can lag under load, so keep asking until the job comes back.
+	var job *jobs.Job
+	var err error
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(250 * time.Millisecond)
+		job, err = s.Poll("agent-b", 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job != nil {
+			break
+		}
+	}
+	if job == nil {
+		t.Fatal("expected the requeued job, got none before the deadline")
 	}
 	if job.ID != j.ID || job.Agent != "agent-b" {
 		t.Fatalf("job was not reassigned to agent-b: %+v", job)
